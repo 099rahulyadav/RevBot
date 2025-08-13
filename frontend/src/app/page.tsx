@@ -1,20 +1,19 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { FaMicrophone, FaPause } from "react-icons/fa";
+import { FaMicrophone, FaMicrophoneSlash } from "react-icons/fa";
 
 export default function Home() {
   const [isMicOn, setIsMicOn] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
-  const [messages, setMessages] = useState<
-    { role: "user" | "ai"; text: string; language?: string }[]
-  >([]);
+  const [isAIResponding, setIsAIResponding] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioQueueRef = useRef<AudioBufferSourceNode[]>([]);
   const lastEndTimeRef = useRef<number>(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const audioBufferRef = useRef<Int16Array[]>([]);
 
   // 🔊 Helper to play sound effect
   const playSound = (src: string) => {
@@ -29,16 +28,15 @@ export default function Home() {
     wsRef.current.onmessage = (event) => {
       if (typeof event.data === "string") {
         const data = JSON.parse(event.data);
-        if (data.type === "user_transcript") {
-          setMessages((prev) => [
-            ...prev,
-            { role: "user", text: data.text, language: data.language },
-          ]);
-        } else if (data.type === "ai_transcript") {
-          setMessages((prev) => [
-            ...prev,
-            { role: "ai", text: data.text, language: data.language },
-          ]);
+        if (data.type === "interrupt") {
+          audioQueueRef.current.forEach((source) => source.stop());
+          audioQueueRef.current = [];
+          lastEndTimeRef.current = audioContextRef.current?.currentTime || 0;
+          setIsAIResponding(false);
+          return;
+        }
+        if (data.type === "ai_transcript") {
+          setIsAIResponding(true);
         }
       } else if (event.data instanceof Blob) {
         event.data.arrayBuffer().then((arrayBuffer) => {
@@ -78,11 +76,17 @@ export default function Home() {
     source.start(startTime);
     lastEndTimeRef.current = startTime + audioBuffer.duration;
     audioQueueRef.current.push(source);
+    source.onended = () => {
+      audioQueueRef.current = audioQueueRef.current.filter((s) => s !== source);
+      if (audioQueueRef.current.length === 0) {
+        setIsAIResponding(false);
+      }
+    };
   };
 
   const toggleMic = async () => {
     if (!isMicOn) {
-      playSound("/mic-on.mp3"); // ✅ Play mic-on sound
+      playSound("/mic-on.mp3");
       try {
         mediaStreamRef.current = await navigator.mediaDevices.getUserMedia({
           audio: true,
@@ -97,9 +101,19 @@ export default function Home() {
           "audio-processor"
         );
         workletNodeRef.current.port.onmessage = (e) => {
-          const buffer = Buffer.from(e.data);
-          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(buffer);
+          const chunk = new Int16Array(e.data);
+          audioBufferRef.current.push(chunk);
+          if (audioBufferRef.current.reduce((acc, c) => acc + c.length, 0) >= 8000) {
+            const combined = new Int16Array(audioBufferRef.current.reduce((acc, c) => acc + c.length, 0));
+            let offset = 0;
+            audioBufferRef.current.forEach((c) => {
+              combined.set(c, offset);
+              offset += c.length;
+            });
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+              wsRef.current.send(combined.buffer);
+            }
+            audioBufferRef.current = [];
           }
         };
         source.connect(workletNodeRef.current);
@@ -108,30 +122,35 @@ export default function Home() {
         console.error("Mic access error:", error);
       }
     } else {
-      playSound("/mic-off.mp3"); // ✅ Play mic-off sound
+      playSound("/mic-off.mp3");
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
       workletNodeRef.current?.disconnect();
       audioContextRef.current?.close();
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: "mic_off" }));
+      }
+      audioBufferRef.current = [];
+      window.location.reload(); // Refresh page on mic-off
     }
     setIsMicOn((prev) => !prev);
   };
 
   return (
     <div
-      className={`min-h-screen flex flex-col items-center justify-center transition-colors duration-300 ${
+      className={`min-h-screen  flex flex-col items-center justify-center transition-colors duration-300 ${
         isDarkMode ? "bg-black text-white" : "bg-gray-100 text-gray-900"
       }`}
     >
       {/* Header with Logo and Dark Mode Toggle */}
-      <div className="absolute top-6 left-6 m-auto">
+      <div className="absolute m-1.5 top-6 left-6 ">
         <img
           src="/revolt_logo.svg"
           alt="Revolt Logo"
-          className={`w-12.5 ${isDarkMode ? "filter invert" : ""}`}
+          className={`w-14 ${isDarkMode ? "filter invert" : ""}`}
         />
       </div>
 
-      <div className="absolute top-4 right-4">
+      <div className="absolute m-1.5 top-4 right-4">
         <label className="relative inline-flex items-center cursor-pointer">
           <input
             type="checkbox"
@@ -140,13 +159,13 @@ export default function Home() {
             className="sr-only"
           />
           <div
-            className={`w-12 h-6 rounded-full transition-colors duration-200 ${
+            className={`w-13.5 h-6.5 rounded-full transition-colors duration-200 ${
               isDarkMode ? "bg-blue-500" : "bg-gray-300"
             }`}
           >
             <div
-              className={`absolute w-5 h-5 bg-white rounded-full top-0.5 transition-transform duration-200 ${
-                isDarkMode ? "translate-x-6" : "translate-x-1"
+              className={`absolute w-5.5 h-5.5 rounded-full top-0.5 transition-transform duration-200 ${
+                isDarkMode ? "translate-x-6 bg-gray-700" : "translate-x-1 bg-white"
               }`}
             />
           </div>
@@ -156,28 +175,33 @@ export default function Home() {
       {/* Main Content */}
       <div className="flex flex-col items-center justify-center px-6 py-auto">
         {/* Bot & Title */}
-        <div className="flex items-center mb-10 space-x-6">
+        <div className="flex items-center mb-10 mt-16 space-x-6">
           <img src="/Rev.gif" alt="Bot" className="w-22 h-22" />
-          <h1 className="text-4xl font-bold">Talk to Rev</h1>
+          <h1 className="text-5xl font-bold">Talk to Rev</h1>
         </div>
 
-        {/* Mic Button */}
-        <button
-          onClick={toggleMic}
-          className={`mt-6 w-18 h-18 rounded-full flex items-center justify-center shadow-lg focus:outline-none 
-            transition-all duration-300 ease-in-out transform
-            ${
-              isMicOn
-                ? "bg-red-500 hover:bg-red-600 hover:scale-110"
-                : "bg-blue-500 hover:bg-blue-600 hover:scale-110"
-            }`}
-        >
-          {isMicOn ? (
-            <FaPause className="w-6 h-6 text-white animate-pulse" />
-          ) : (
-            <FaMicrophone className="w-6 h-6 text-white" />
+        {/* Mic Button and Loading Indicator */}
+        <div className="flex flex-col items-center">
+          <button
+            onClick={toggleMic}
+            className={`mt-6 w-18 h-18 rounded-full flex items-center justify-center shadow-lg focus:outline-none 
+              transition-all duration-300 ease-in-out transform
+              ${
+                isMicOn
+                  ? "bg-red-500 hover:bg-red-600 hover:scale-110"
+                  : "bg-blue-500 hover:bg-blue-600 hover:scale-110"
+              }`}
+          >
+            {isMicOn ? (
+              <FaMicrophoneSlash className="w-6 h-6 text-white animate-pulse" />
+            ) : (
+              <FaMicrophone className="w-6 h-6 text-white" />
+            )}
+          </button>
+          {isAIResponding && (
+            <div className="mt-4 text-sm animate-pulse">AI is responding...</div>
           )}
-        </button>
+        </div>
       </div>
 
       {/* Bottom spacing */}

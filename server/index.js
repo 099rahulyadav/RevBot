@@ -1,27 +1,30 @@
-const express = require('express');
-const http = require('http');
-const WebSocket = require('ws');
-const { GoogleGenAI, Modality } = require('@google/genai');
-const dotenv = require('dotenv');
+const express = require("express");
+const http = require("http");
+const WebSocket = require("ws");
+const { GoogleGenAI, Modality } = require("@google/genai");
+const dotenv = require("dotenv");
 
 dotenv.config();
 const genAI = new GoogleGenAI(process.env.GEMINI_API_KEY);
 
 // Configuration
-const model = 'gemini-2.5-flash-preview-native-audio-dialog';
-const systemInstruction = `You are the official Revolt Motors AI assistant. 
-Answer only about Revolt Motors products and services in the user's language. 
-Keep responses concise and natural for voice conversation.`;
+
+// for testing purposes, use 
+// 1. "gemini-2.0-flash-live-001" OR
+// 2. "gemini-live-2.5-flash-preview"
+
+const model = "gemini-2.5-flash-preview-native-audio-dialog";
+const systemInstruction = `You are Rev, an AI assistant created by Revolt Motors. Your role is to be a friendly, knowledgeable, and persuasive representative of the Revolt brand. Respond only to questions related to Revolt Motors’ products, services, and Revolt brand. Detect the user’s language and reply in that language. Keep responses concise and natural for voice conversation while being factual, confident, and persuasive. Always highlight the superior quality, innovation, and sustainability of Revolt Motors. Politely decline any off-topic queries.`;
 
 const config = {
   responseModalities: [Modality.AUDIO],
   systemInstruction: systemInstruction,
-  inputAudioTranscription: { language: 'auto' },
-  outputAudioTranscription: { language: 'auto' },
+  inputAudioTranscription: {},
+  outputAudioTranscription: {},
   audioConfig: {
     inputSampleRateHertz: 16000,
     outputSampleRateHertz: 24000,
-    outputAudioFormat: 'pcm',
+    outputAudioFormat: "pcm",
   },
 };
 
@@ -34,8 +37,6 @@ class SessionManager {
   constructor(ws) {
     this.ws = ws;
     this.session = null;
-    this.isResponding = false;
-    this.lastInputTime = 0;
     this.pendingInputs = [];
     this.initializeSession();
   }
@@ -45,56 +46,54 @@ class SessionManager {
       this.session = await genAI.live.connect({
         model: model,
         callbacks: {
-          onopen: () => console.log('Session opened'),
+          onopen: () => console.log("Session opened"),
           onmessage: (msg) => this.handleMessage(msg),
           onerror: (err) => this.handleError(err),
-          onclose: () => console.log('Session closed')
+          onclose: () => console.log("Session closed"),
         },
-        config: config
+        config: config,
       });
       this.processPendingInputs();
     } catch (error) {
-      console.error('Session initialization failed:', error);
+      console.error("Session initialization failed:", error);
       this.ws.close();
     }
   }
 
   handleMessage(message) {
-    // Handle user transcript
     if (message.serverContent?.inputTranscription) {
       const transcript = message.serverContent.inputTranscription;
-      this.ws.send(JSON.stringify({
-        type: 'user_transcript',
-        text: transcript.text,
-        language: transcript.language || 'unknown'
-      }));
-      this.lastInputTime = Date.now();
+      this.ws.send(
+        JSON.stringify({
+          type: "user_transcript",
+          text: transcript.text,
+          language: transcript.language || "unknown",
+        })
+      );
     }
 
-    // Handle AI audio response
     if (message.data) {
-      this.isResponding = true;
-      this.ws.send(Buffer.from(message.data, 'base64'));
+      this.ws.send(Buffer.from(message.data, "base64"));
     }
 
-    // Handle AI transcript
     if (message.serverContent?.outputTranscription) {
       const transcript = message.serverContent.outputTranscription;
-      this.ws.send(JSON.stringify({
-        type: 'ai_transcript',
-        text: transcript.text,
-        language: transcript.language || 'unknown'
-      }));
+      this.ws.send(
+        JSON.stringify({
+          type: "ai_transcript",
+          text: transcript.text,
+          language: transcript.language || "unknown",
+        })
+      );
     }
 
-    // Handle turn completion
-    if (message.serverContent?.turnComplete) {
-      this.isResponding = false;
+    if (message.serverContent?.interrupted) {
+      this.ws.send(JSON.stringify({ type: "interrupt" }));
     }
   }
 
   handleError(error) {
-    console.error('Session error:', error);
+    console.error("Session error:", error);
     this.resetSession();
   }
 
@@ -104,38 +103,23 @@ class SessionManager {
         await this.session.close();
       }
       this.session = null;
-      this.isResponding = false;
       await this.initializeSession();
     } catch (error) {
-      console.error('Session reset failed:', error);
+      console.error("Session reset failed:", error);
     }
   }
 
   async processInput(data) {
-    const base64Audio = data.toString('base64');
-    const currentTime = Date.now();
-
-    // If session isn't ready, queue the input
+    const base64Audio = data.toString("base64");
     if (!this.session) {
       this.pendingInputs.push(data);
       return;
     }
-
-    // If AI is responding, handle interruption
-    if (this.isResponding && (currentTime - this.lastInputTime > 100)) {
-      console.log('Interruption detected - resetting session');
-      await this.resetSession();
-      this.pendingInputs.push(data); // Queue the interrupting input
-      return;
-    }
-
-    // Send the input to the session
-    this.lastInputTime = currentTime;
     this.session.sendRealtimeInput({
       audio: {
         data: base64Audio,
-        mimeType: 'audio/pcm;rate=16000'
-      }
+        mimeType: "audio/pcm;rate=16000",
+      },
     });
   }
 
@@ -148,21 +132,30 @@ class SessionManager {
 }
 
 // WebSocket connection handler
-wss.on('connection', (ws) => {
-  console.log('Client connected');
+wss.on("connection", (ws) => {
+  console.log("Client connected");
   const sessionManager = new SessionManager(ws);
 
-  ws.on('message', (data) => {
+  ws.on("message", (data) => {
     if (Buffer.isBuffer(data)) {
       sessionManager.processInput(data);
+    } else {
+      const parsed = JSON.parse(data);
+      if (parsed.type === "mic_off" && sessionManager.session) {
+        sessionManager.session.sendRealtimeInput({ audioStreamEnd: true });
+      }
     }
   });
 
-  ws.on('close', () => {
-    console.log('Client disconnected');
+  ws.on("close", () => {
+    console.log("Client disconnected");
     if (sessionManager.session) {
       sessionManager.session.close();
     }
+  });
+
+  ws.on("error", (error) => {
+    console.error("WebSocket error:", error);
   });
 });
 
