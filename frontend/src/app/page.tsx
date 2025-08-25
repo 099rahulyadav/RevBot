@@ -23,7 +23,7 @@ export default function Home() {
 
   // WebSocket connection
   useEffect(() => {
-    wsRef.current = new WebSocket("ws://localhost:3001");
+    wsRef.current = new WebSocket(process.env.NEXT_PUBLIC_BACKEND_WS_URL || "null");
 
     wsRef.current.onmessage = (event) => {
       if (typeof event.data === "string") {
